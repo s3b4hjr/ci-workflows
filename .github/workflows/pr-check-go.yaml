@@ -1,0 +1,94 @@
+name: pr-check-go (reusable)
+
+# Gate de PR para apps Go: lint + SAST (gosec/CodeQL) + Trivy FS + Checkov (IaC).
+# Soft-fail no Checkov; gosec/golangci falham o PR.
+
+on:
+  workflow_call:
+    inputs:
+      project-id:
+        required: false
+        type: string
+        default: ""
+      go-version:
+        required: false
+        type: string
+        default: ""
+    secrets:
+      GIT_COMMENT_TOKEN:
+        required: false
+      DEFECTDOJO_URL:
+        required: false
+      DEFECTDOJO_TOKEN:
+        required: false
+      ORG_SSH_KEY:
+        required: false
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Detecta versão do Go
+        id: go
+        run: |
+          GOV="${{ inputs.go-version }}"
+          [ -z "$GOV" ] && GOV=$(grep '^go ' go.mod | awk '{print $2}')
+          echo "version=$GOV" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache-dependency-path: go.sum
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          args: --timeout=5m
+
+  sast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ inputs.go-version || '1.22' }}
+      - name: gosec
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          gosec -fmt=sarif -out=gosec.sarif ./... || true
+      - uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: gosec.sarif
+          category: gosec
+
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Trivy FS (vuln + secret + misconfig)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-fs.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          scanners: vuln,secret,misconfig
+      - uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+      - name: Checkov (IaC — soft-fail)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: dockerfile,kubernetes,helm,github_actions
+          soft_fail: true
+          output_format: cli

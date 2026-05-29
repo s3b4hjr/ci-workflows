@@ -1,0 +1,101 @@
+name: docker-image-security-scan (reusable)
+
+# Escaneia uma imagem já publicada no GCR (vuln + secret + misconfig) com Trivy.
+# Autentica no registry via WIF (token de acesso). Bloqueia se exceder os limites.
+# Variables esperadas: WIF_PROVIDER, WIF_SERVICE_ACCOUNT.
+
+on:
+  workflow_call:
+    inputs:
+      image-ref:
+        description: "Imagem completa (registry/project/app:tag)"
+        required: true
+        type: string
+      gcp-project-id:
+        required: true
+        type: string
+      scan-severity:
+        required: false
+        type: string
+        default: "CRITICAL,HIGH"
+      max-allowed-vulnerabilities:
+        required: false
+        type: number
+        default: 0
+      upload-defectdojo:
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      DEFECTDOJO_URL:
+        required: false
+      DEFECTDOJO_TOKEN:
+        required: false
+    outputs:
+      scan-status:
+        value: ${{ jobs.scan.outputs.status }}
+      total-vulnerabilities:
+        value: ${{ jobs.scan.outputs.vulns }}
+
+permissions:
+  contents: read
+  security-events: write
+  id-token: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      status: ${{ steps.gate.outputs.status }}
+      vulns: ${{ steps.count.outputs.vulns }}
+    steps:
+      - name: GCP Auth (OIDC/WIF)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+          token_format: access_token
+      - uses: google-github-actions/setup-gcloud@v3.0.1
+
+      - name: Token do registry (Trivy auth)
+        id: token
+        run: echo "value=$(gcloud auth print-access-token)" >> "$GITHUB_OUTPUT"
+
+      - name: Trivy image scan (vuln + secret + misconfig)
+        uses: aquasecurity/trivy-action@0.28.0
+        env:
+          TRIVY_USERNAME: oauth2accesstoken
+          TRIVY_PASSWORD: ${{ steps.token.outputs.value }}
+        with:
+          scan-type: image
+          image-ref: ${{ inputs.image-ref }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: ${{ inputs.scan-severity }}
+          scanners: vuln,secret,misconfig
+
+      - name: Conta findings
+        id: count
+        run: |
+          N=$(jq '[.runs[].results[]?] | length' trivy-results.sarif 2>/dev/null || echo 0)
+          echo "vulns=$N" >> "$GITHUB_OUTPUT"
+
+      - name: Upload SARIF (code scanning)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+      - name: Gate (limite de vulnerabilidades)
+        id: gate
+        env:
+          FOUND: ${{ steps.count.outputs.vulns }}
+          MAX: ${{ inputs.max-allowed-vulnerabilities }}
+        run: |
+          echo "encontrados=$FOUND, limite=$MAX (severidade ${{ inputs.scan-severity }})"
+          if [ "$FOUND" -gt "$MAX" ]; then
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            echo "::error::$FOUND vulnerabilidades acima do limite $MAX"
+            exit 1
+          fi
+          echo "status=passed" >> "$GITHUB_OUTPUT"

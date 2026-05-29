@@ -1,0 +1,112 @@
+name: release-branch-automation (reusable)
+
+# Em push na base_branch (ex: develop): calcula o próximo SemVer a partir de
+# Conventional Commits e cria uma tag RC (vX.Y.Z-rc.N) anotada.
+# Usa GIT_COMMENT_TOKEN (PAT classic) pra que o push da tag DISPARE o build-go
+# (o GITHUB_TOKEN padrão não dispara workflows em cascata).
+
+on:
+  workflow_call:
+    inputs:
+      default_bump:
+        required: false
+        type: string
+        default: patch          # patch | minor | major
+      initial_version:
+        required: false
+        type: string
+        default: "0.1.0"
+      base_branch:
+        required: false
+        type: string
+        default: develop
+      target_pr_base:
+        required: false
+        type: string
+        default: main
+      backmerge_branch:
+        required: false
+        type: string
+        default: develop
+      gcp_project_id:
+        required: false
+        type: string
+        default: ""
+      image_name:
+        required: false
+        type: string
+        default: ""
+      image_wait_timeout:
+        required: false
+        type: number
+        default: 20
+    secrets:
+      GIT_COMMENT_TOKEN:
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      rc_tag: ${{ steps.ver.outputs.rc_tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GIT_COMMENT_TOKEN }}   # PAT pra disparar workflows na tag
+
+      - name: Calcula próximo SemVer (Conventional Commits) e cria tag RC
+        id: ver
+        env:
+          DEFAULT_BUMP: ${{ inputs.default_bump }}
+          INITIAL: ${{ inputs.initial_version }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # última tag de release estável (ignora RCs)
+          LAST=$(git tag --list 'v*' | grep -vE '\-rc\.' | sort -V | tail -1 || true)
+          if [ -z "$LAST" ]; then
+            NEXT="$INITIAL"
+            echo "sem tag anterior — usando initial_version $INITIAL"
+          else
+            BASE=${LAST#v}
+            RANGE="${LAST}..HEAD"
+            LOG=$(git log --format='%s%n%b' "$RANGE" || true)
+            BUMP="$DEFAULT_BUMP"
+            if echo "$LOG" | grep -qE '(^|\n)(feat|fix|refactor|perf)(\(.+\))?!:|BREAKING CHANGE'; then BUMP=major
+            elif echo "$LOG" | grep -qE '(^|\n)feat(\(.+\))?:'; then BUMP=minor
+            elif echo "$LOG" | grep -qE '(^|\n)(fix|perf|refactor)(\(.+\))?:'; then BUMP=patch
+            fi
+            IFS=. read -r MA MI PA <<< "$BASE"
+            case "$BUMP" in
+              major) MA=$((MA+1)); MI=0; PA=0 ;;
+              minor) MI=$((MI+1)); PA=0 ;;
+              patch) PA=$((PA+1)) ;;
+            esac
+            NEXT="$MA.$MI.$PA"
+            echo "bump=$BUMP  $LAST -> v$NEXT"
+          fi
+
+          # próximo número de RC pra essa versão
+          N=1
+          while git rev-parse "v${NEXT}-rc.${N}" >/dev/null 2>&1; do N=$((N+1)); done
+          RC="v${NEXT}-rc.${N}"
+
+          git tag -a "$RC" -m "Release candidate $RC"
+          git push origin "$RC"
+
+          echo "version=v$NEXT" >> "$GITHUB_OUTPUT"
+          echo "rc_tag=$RC"     >> "$GITHUB_OUTPUT"
+          {
+            echo "## release-branch-automation"
+            echo "- Próxima versão: \`v$NEXT\`"
+            echo "- Tag RC criada: \`$RC\` (dispara o build-go)"
+          } >> "$GITHUB_STEP_SUMMARY"

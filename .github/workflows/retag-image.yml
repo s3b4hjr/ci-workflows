@@ -1,0 +1,56 @@
+name: retag-image (reusable)
+
+# Promove uma imagem (ex: RC -> prod) adicionando uma nova tag SEM rebuild.
+# Mantém o mesmo digest -> imutabilidade preservada. Auth via WIF.
+# Variables esperadas: WIF_PROVIDER, WIF_SERVICE_ACCOUNT.
+
+on:
+  workflow_call:
+    inputs:
+      source-image:
+        description: "Imagem de origem completa (ex: gcr.io/PROJECT/app:v1.2.3-rc.2)"
+        required: true
+        type: string
+      target-tag:
+        description: "Nova tag de destino (ex: v1.2.3)"
+        required: true
+        type: string
+    outputs:
+      full-image:
+        value: ${{ jobs.retag.outputs.full_target }}
+      image-tag:
+        value: ${{ jobs.retag.outputs.target_tag }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  retag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      full_target: ${{ steps.retag.outputs.full_target }}
+      target_tag: ${{ steps.retag.outputs.target_tag }}
+    steps:
+      - name: GCP Auth (OIDC/WIF)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3.0.1
+
+      - name: Retag (add-tag, sem download de layers)
+        id: retag
+        env:
+          SOURCE: ${{ inputs.source-image }}
+          TARGET_TAG: ${{ inputs.target-tag }}
+        run: |
+          set -euo pipefail
+          gcloud container images describe "$SOURCE" >/dev/null   # valida origem
+          BASE="${SOURCE%:*}"                                     # remove :tag
+          TARGET="$BASE:$TARGET_TAG"
+          gcloud container images add-tag "$SOURCE" "$TARGET" --quiet
+          echo "full_target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "target_tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
+          echo "::notice::$SOURCE -> $TARGET"

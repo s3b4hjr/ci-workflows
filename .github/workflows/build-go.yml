@@ -1,0 +1,146 @@
+name: build-go (reusable)
+
+# Builda e publica a imagem Docker de um app Go no GCR via WIF.
+# Lê o nome do app de helm/Chart.yaml e a versão do Go de go.mod (se não informada).
+# Variables esperadas no repo consumidor: WIF_PROVIDER, WIF_SERVICE_ACCOUNT.
+
+on:
+  workflow_call:
+    inputs:
+      image-tag:
+        description: "Tag da imagem (ex: v1.2.3, develop-abc12345)"
+        required: true
+        type: string
+      gcp-project-id:
+        description: "Projeto GCP do registry"
+        required: true
+        type: string
+      registry:
+        required: false
+        type: string
+        default: gcr.io
+      go-version:
+        description: "Versão do Go. Vazio = detecta do go.mod"
+        required: false
+        type: string
+        default: ""
+      cgo-enabled:
+        required: false
+        type: boolean
+        default: false
+      dockerfile:
+        required: false
+        type: string
+        default: Dockerfile
+      build-path:
+        required: false
+        type: string
+        default: "."
+      extra-tags:
+        description: "Tags extras (uma por linha), ex: hml ou latest"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      ORG_SSH_KEY:
+        required: false
+      GIT_COMMENT_TOKEN:
+        required: false
+    outputs:
+      image-tag:
+        value: ${{ jobs.build.outputs.image_tag }}
+      full-image:
+        value: ${{ jobs.build.outputs.full_image }}
+      app-name:
+        value: ${{ jobs.build.outputs.app_name }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      full_image: ${{ steps.meta.outputs.full_image }}
+      app_name: ${{ steps.meta.outputs.app_name }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Metadados (app de helm/Chart.yaml, go de go.mod)
+        id: meta
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          PROJECT: ${{ inputs.gcp-project-id }}
+          TAG: ${{ inputs.image-tag }}
+        run: |
+          set -euo pipefail
+          APP=$(grep '^name:' helm/Chart.yaml | awk '{print $2}' | tr '[:upper:]' '[:lower:]')
+          GOV="${{ inputs.go-version }}"
+          [ -z "$GOV" ] && GOV=$(grep '^go ' go.mod | awk '{print $2}')
+          echo "app_name=$APP"        >> "$GITHUB_OUTPUT"
+          echo "go_version=$GOV"      >> "$GITHUB_OUTPUT"
+          echo "image_tag=$TAG"       >> "$GITHUB_OUTPUT"
+          echo "full_image=$REGISTRY/$PROJECT/$APP:$TAG" >> "$GITHUB_OUTPUT"
+
+      # build acontece DENTRO do Dockerfile (multi-stage). Aqui só carregamos a chave
+      # SSH no agent p/ o buildx encaminhar (`ssh: default`) e baixar módulos privados.
+      - name: SSH agent (módulos privados, se ORG_SSH_KEY informado)
+        env:
+          ORG_SSH_KEY: ${{ secrets.ORG_SSH_KEY }}
+        run: |
+          if [ -z "${ORG_SSH_KEY:-}" ]; then echo "sem ORG_SSH_KEY — pulando"; exit 0; fi
+          eval "$(ssh-agent -s)"
+          echo "$ORG_SSH_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "GOPRIVATE=github.com/${{ github.repository_owner }}" >> "$GITHUB_ENV"
+
+      - name: GCP Auth (OIDC/WIF)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3.0.1
+      - run: gcloud auth configure-docker --quiet
+
+      - uses: docker/setup-buildx-action@v4
+      - name: Tags da imagem
+        id: tags
+        env:
+          FULL: ${{ steps.meta.outputs.full_image }}
+          BASE: ${{ inputs.registry }}/${{ inputs.gcp-project-id }}/${{ steps.meta.outputs.app_name }}
+          EXTRA: ${{ inputs.extra-tags }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "$FULL"
+            while IFS= read -r t; do [ -n "$t" ] && echo "$BASE:$t"; done <<< "$EXTRA"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.build-path }}
+          file: ${{ inputs.dockerfile }}
+          push: true
+          ssh: default                # encaminha o SSH agent p/ `RUN --mount=type=ssh`
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=registry,ref=${{ steps.meta.outputs.full_image }}-buildcache
+          cache-to: type=registry,ref=${{ steps.meta.outputs.full_image }}-buildcache,mode=max
+          build-args: |
+            GO_VERSION=${{ steps.meta.outputs.go_version }}
+            GIT_COMMIT=${{ github.sha }}
+            GOPRIVATE=${{ env.GOPRIVATE }}
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## build-go"
+            echo "| Campo | Valor |"; echo "|---|---|"
+            echo "| App | \`${{ steps.meta.outputs.app_name }}\` |"
+            echo "| Imagem | \`${{ steps.meta.outputs.full_image }}\` |"
+            echo "| Go | \`${{ steps.meta.outputs.go_version }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
